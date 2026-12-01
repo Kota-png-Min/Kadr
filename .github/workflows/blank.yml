@@ -1,0 +1,125 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # FilmCraft release the engine is built from (tag on github.com/storytold/filmcraft)
+  FILMCRAFT_REF: v0.21.0
+  NDK_VERSION: 26.3.11579264
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Find the Kadr project (unpack a zip from the repo root if needed)
+        run: |
+          find_root() {
+            B=$(find . -maxdepth 5 -path '*native/kadr-bridge/Cargo.toml' -not -path './.git/*' | head -1)
+            [ -n "$B" ] && (cd "$(dirname "$B")/../.." && pwd)
+          }
+          ROOT=$(find_root || true)
+          if [ -z "$ROOT" ]; then
+            for Z in ./*.zip; do
+              [ -f "$Z" ] || continue
+              if unzip -l "$Z" | grep -q 'kadr-bridge/Cargo.toml'; then
+                echo "Project archive: $Z"
+                unzip -o -q "$Z" -d _src
+                break
+              fi
+            done
+            ROOT=$(find_root || true)
+          fi
+          if [ -z "$ROOT" ]; then
+            echo "::error::Kadr project not found. Upload the folder or kadr-stage1.zip to the repository root."
+            find . -maxdepth 4 -not -path './.git/*' | sort | head -60
+            exit 1
+          fi
+          echo "Project root: $ROOT"
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Rust (stable) with the Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Set up Android SDK 34 and NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-34 build-tools;34.0.0 ndk;${{ env.NDK_VERSION }}"
+
+      - name: Point the build to the SDK and NDK
+        run: |
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          rm -f "$ROOT/android/local.properties"
+          echo "sdk.dir=$ANDROID_HOME" > "$ROOT/android/local.properties"
+
+      - name: Fetch FilmCraft source (unless engine/ is already in the project)
+        run: |
+          cd "$ROOT"
+          if [ ! -d engine ]; then
+            git clone --depth 1 --branch "$FILMCRAFT_REF" https://github.com/storytold/filmcraft engine \
+              || git clone --depth 1 --branch "${FILMCRAFT_REF#v}" https://github.com/storytold/filmcraft engine
+          fi
+          cp -r native/kadr-bridge engine/crates/kadr-bridge
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ env.ROOT }}/engine
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build the native library (arm64)
+        run: |
+          cd "$ROOT/engine"
+          cargo ndk -t arm64-v8a -P 29 -o ../android/app/src/main/jniLibs build --release -p kadr-bridge
+
+      - name: Bundle licence and attribution files into the app
+        run: |
+          cd "$ROOT"
+          mkdir -p android/app/src/main/assets/legal
+          cp NOTICE android/app/src/main/assets/legal/KADR-NOTICE.txt
+          cp LICENSE-MIT android/app/src/main/assets/legal/KADR-LICENSE-MIT.txt
+          cp engine/NOTICE engine/LICENSE-MIT engine/LICENSE-APACHE engine/ATTRIBUTION.md android/app/src/main/assets/legal/
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build debug APK
+        run: |
+          cd "$ROOT/android"
+          gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kadr-apk
+          path: ${{ env.ROOT }}/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build reports if the build failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-reports
+          path: ${{ env.ROOT }}/android/app/build/reports
+          if-no-files-found: ignore
